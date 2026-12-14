@@ -1,0 +1,38 @@
+name: Build ProHUD Mod JAR
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Depoyu cek
+        uses: actions/checkout@v4
+
+      - name: Java 21 Kurulumu
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Gradle Kurulumu ve Derleme
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Mod JAR Dosyasini Derle
+        run: gradle build --no-daemon
+
+      - name: Derlenen Mod JAR Dosyasini Yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProHUD-1.21.11-Fabric
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
+            !build/libs/*-dev.jar
+          if-no-files-found: error
