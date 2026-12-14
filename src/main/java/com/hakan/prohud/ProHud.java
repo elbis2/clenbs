@@ -11,10 +11,8 @@ import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.util.InputUtil;
-import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.entity.projectile.ProjectileUtil;
-import net.minecraft.item.ItemStack;
 import net.minecraft.text.Text;
 import net.minecraft.util.ActionResult;
 import net.minecraft.util.Identifier;
@@ -29,20 +27,16 @@ public class ProHud implements ClientModInitializer {
     private static boolean enabled = true;
     private static KeyBinding toggleKey;
 
-    private static PlayerEntity lastHitTarget = null;
-    private static long lastHitTimeMs = 0L;
-    private static final long TARGET_DISPLAY_DURATION_MS = 3500L;
+    // Vurulan veya odaklanilan aktif hedef
+    private static PlayerEntity activeTarget = null;
+    private static long lastActiveTimeMs = 0L;
+    private static final long ACTIVE_HOLD_MS = 3200L;
 
-    private static PlayerEntity aimFocusTarget = null;
-    private static double aimFocusDistance = -1.0;
-    private static boolean isDirectOnHitbox = false;
+    private static double targetDistance = -1.0;
+    private static boolean directOnHitbox = false;
 
-    private static final EquipmentSlot[] ARMOR_SLOTS = new EquipmentSlot[]{
-            EquipmentSlot.HEAD,
-            EquipmentSlot.CHEST,
-            EquipmentSlot.LEGS,
-            EquipmentSlot.FEET
-    };
+    // Akici gecis icin yumusatilmis can degeri (yorgunken ani sicramalari onler)
+    private static float smoothHp = -1.0f;
 
     @Override
     public void onInitializeClient() {
@@ -54,14 +48,16 @@ public class ProHud implements ClientModInitializer {
                 prohudCategory
         ));
 
+        // Rakibe vuruldugunda hedefi aninda kilitle ve sureyi yenile
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hitResult) -> {
             if (world.isClient() && entity instanceof PlayerEntity targetPlayer && targetPlayer != player) {
-                lastHitTarget = targetPlayer;
-                lastHitTimeMs = System.currentTimeMillis();
+                activeTarget = targetPlayer;
+                lastActiveTimeMs = System.currentTimeMillis();
             }
             return ActionResult.PASS;
         });
 
+        // Her tick'te odak ve menzil bilgisini guncelle
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             while (toggleKey.wasPressed()) {
                 enabled = !enabled;
@@ -74,70 +70,78 @@ public class ProHud implements ClientModInitializer {
             }
 
             if (!enabled || client.player == null || client.world == null) {
-                aimFocusTarget = null;
-                isDirectOnHitbox = false;
+                activeTarget = null;
+                directOnHitbox = false;
+                smoothHp = -1.0f;
                 return;
             }
 
-            updateAimFocus(client);
+            updateFocusTarget(client);
 
-            if (lastHitTarget != null && (!lastHitTarget.isAlive() || lastHitTarget.isRemoved())) {
-                lastHitTarget = null;
+            if (activeTarget != null && (!activeTarget.isAlive() || activeTarget.isRemoved())) {
+                activeTarget = null;
             }
         });
 
         HudRenderCallback.EVENT.register(this::renderHud);
     }
 
-    private void updateAimFocus(MinecraftClient client) {
+    private void updateFocusTarget(MinecraftClient client) {
         PlayerEntity self = client.player;
         if (self == null) return;
 
-        double maxScanRange = 6.0;
+        double maxRange = 6.0;
         Vec3d eyePos = self.getCameraPosVec(1.0f);
         Vec3d lookVec = self.getRotationVec(1.0f);
-        Vec3d endVec = eyePos.add(lookVec.x * maxScanRange, lookVec.y * maxScanRange, lookVec.z * maxScanRange);
-        Box searchBox = self.getBoundingBox().stretch(lookVec.multiply(maxScanRange)).expand(1.0);
+        Vec3d endVec = eyePos.add(lookVec.x * maxRange, lookVec.y * maxRange, lookVec.z * maxRange);
+        Box searchBox = self.getBoundingBox().stretch(lookVec.multiply(maxRange)).expand(1.0);
 
+        // 1. Crosshair dogrudan rakip hitbox'ina degiyor mu?
         EntityHitResult hitResult = ProjectileUtil.raycast(
                 self,
                 eyePos,
                 endVec,
                 searchBox,
                 e -> e instanceof PlayerEntity p && !p.isSpectator() && p.isAlive() && p != self,
-                maxScanRange * maxScanRange
+                maxRange * maxRange
         );
 
-        if (hitResult != null && hitResult.getEntity() instanceof PlayerEntity directTarget) {
-            aimFocusTarget = directTarget;
-            aimFocusDistance = eyePos.distanceTo(hitResult.getPos());
-            isDirectOnHitbox = true;
+        if (hitResult != null && hitResult.getEntity() instanceof PlayerEntity direct) {
+            activeTarget = direct;
+            targetDistance = eyePos.distanceTo(hitResult.getPos());
+            directOnHitbox = true;
+            lastActiveTimeMs = System.currentTimeMillis();
             return;
         }
 
-        isDirectOnHitbox = false;
-        PlayerEntity bestNearTarget = null;
-        double bestDot = 0.965;
+        // 2. Tam merkezde degilse, yorgunken bile takibi kolaylastiran dar bakis konisindeki oyuncuyu bul
+        directOnHitbox = false;
+        PlayerEntity bestCandidate = null;
+        double bestDot = 0.968;
         double bestDist = 7.0;
 
-        for (PlayerEntity candidate : client.world.getPlayers()) {
-            if (candidate == self || !candidate.isAlive() || candidate.isSpectator() || candidate.isInvisible()) {
-                continue;
-            }
-            double dist = self.distanceTo(candidate);
+        for (PlayerEntity p : client.world.getPlayers()) {
+            if (p == self || !p.isAlive() || p.isSpectator() || p.isInvisible()) continue;
+            double dist = self.distanceTo(p);
             if (dist > 7.0) continue;
 
-            Vec3d toCandidate = candidate.getBoundingBox().getCenter().subtract(eyePos).normalize();
-            double dot = lookVec.dotProduct(toCandidate);
+            Vec3d toPlayer = p.getBoundingBox().getCenter().subtract(eyePos).normalize();
+            double dot = lookVec.dotProduct(toPlayer);
             if (dot > bestDot) {
                 bestDot = dot;
-                bestNearTarget = candidate;
+                bestCandidate = p;
                 bestDist = dist;
             }
         }
 
-        aimFocusTarget = bestNearTarget;
-        aimFocusDistance = bestNearTarget != null ? bestDist : -1.0;
+        if (bestCandidate != null) {
+            activeTarget = bestCandidate;
+            targetDistance = bestDist;
+            lastActiveTimeMs = System.currentTimeMillis();
+        } else if (System.currentTimeMillis() - lastActiveTimeMs > ACTIVE_HOLD_MS) {
+            activeTarget = null;
+            targetDistance = -1.0;
+        }
     }
 
     private void renderHud(DrawContext context, RenderTickCounter tickCounter) {
@@ -146,119 +150,101 @@ public class ProHud implements ClientModInitializer {
         MinecraftClient client = MinecraftClient.getInstance();
         if (client.player == null || client.options.hudHidden) return;
 
+        if (activeTarget == null || !activeTarget.isAlive()) {
+            smoothHp = -1.0f;
+            return;
+        }
+
+        long elapsed = System.currentTimeMillis() - lastActiveTimeMs;
+        if (elapsed > ACTIVE_HOLD_MS) {
+            activeTarget = null;
+            smoothHp = -1.0f;
+            return;
+        }
+
         int screenW = context.getScaledWindowWidth();
         int screenH = context.getScaledWindowHeight();
         int centerX = screenW / 2;
         int centerY = screenH / 2;
         TextRenderer textRenderer = client.textRenderer;
 
-        renderAimFocusReticle(context, textRenderer, centerX, centerY);
-
-        long now = System.currentTimeMillis();
-        if (lastHitTarget != null && (now - lastHitTimeMs) <= TARGET_DISPLAY_DURATION_MS && lastHitTarget.isAlive()) {
-            float remainingRatio = 1.0f - ((float) (now - lastHitTimeMs) / (float) TARGET_DISPLAY_DURATION_MS);
-            renderMiniTargetHud(context, textRenderer, lastHitTarget, centerX, centerY, remainingRatio);
+        float tickDelta = tickCounter.getTickProgress(false);
+        float actualHp = activeTarget.getHealth() + activeTarget.getAbsorptionAmount();
+        if (smoothHp < 0.0f) {
+            smoothHp = actualHp;
+        } else {
+            smoothHp = MathHelper.lerp(Math.min(1.0f, tickDelta * 0.35f), smoothHp, actualHp);
         }
+
+        renderSmoothAimBrackets(context, centerX, centerY);
+        renderTargetNameWithRedHealthAbove(context, textRenderer, activeTarget, smoothHp, centerX, centerY);
     }
 
-    private void renderAimFocusReticle(DrawContext context, TextRenderer textRenderer, int centerX, int centerY) {
-        if (aimFocusTarget == null) return;
+    // Yorgunken bile odak ve vurus zamanlamasini netlestiren ince, goz yormayan parantezler
+    private void renderSmoothAimBrackets(DrawContext context, int centerX, int centerY) {
+        boolean inReach = targetDistance > 0.0 && targetDistance <= 3.05;
 
-        boolean inReach = aimFocusDistance > 0 && aimFocusDistance <= 3.05;
-
-        int accentColor;
-        if (isDirectOnHitbox && inReach) {
-            accentColor = 0xCC4EE8B8;
-        } else if (isDirectOnHitbox) {
-            accentColor = 0xBBE8C84E;
+        int bracketColor;
+        if (directOnHitbox && inReach) {
+            bracketColor = 0xD8FF5A5A; // Vurus menzilinde yumusak kirmizi-mercan odak
+        } else if (directOnHitbox) {
+            bracketColor = 0xB8F0C475; // Hitbox ustunde ama menzil disinda yumusak altin
         } else {
-            accentColor = 0x7788C4E8;
+            bracketColor = 0x789CC8E8; // Takip konisinde sakin buz mavisi
         }
 
-        int offset = isDirectOnHitbox ? 7 : 10;
+        int offset = directOnHitbox ? 7 : 10;
         int len = 3;
 
-        context.fill(centerX - offset, centerY - offset, centerX - offset + len, centerY - offset + 1, accentColor);
-        context.fill(centerX - offset, centerY - offset, centerX - offset + 1, centerY - offset + len, accentColor);
-        context.fill(centerX + offset - len + 1, centerY - offset, centerX + offset + 1, centerY - offset + 1, accentColor);
-        context.fill(centerX + offset, centerY - offset, centerX + offset + 1, centerY - offset + len, accentColor);
-        context.fill(centerX - offset, centerY + offset, centerX - offset + len, centerY + offset + 1, accentColor);
-        context.fill(centerX - offset, centerY + offset - len + 1, centerX - offset + 1, centerY + offset + 1, accentColor);
-        context.fill(centerX + offset - len + 1, centerY + offset, centerX + offset + 1, centerY + offset + 1, accentColor);
-        context.fill(centerX + offset, centerY + offset - len + 1, centerX + offset + 1, centerY + offset + 1, accentColor);
+        // Sol ust
+        context.fill(centerX - offset, centerY - offset, centerX - offset + len, centerY - offset + 1, bracketColor);
+        context.fill(centerX - offset, centerY - offset, centerX - offset + 1, centerY - offset + len, bracketColor);
+        // Sag ust
+        context.fill(centerX + offset - len + 1, centerY - offset, centerX + offset + 1, centerY - offset + 1, bracketColor);
+        context.fill(centerX + offset, centerY - offset, centerX + offset + 1, centerY - offset + len, bracketColor);
+        // Sol alt
+        context.fill(centerX - offset, centerY + offset, centerX - offset + len, centerY + offset + 1, bracketColor);
+        context.fill(centerX - offset, centerY + offset - len + 1, centerX - offset + 1, centerY + offset + 1, bracketColor);
+        // Sag alt
+        context.fill(centerX + offset - len + 1, centerY + offset, centerX + offset + 1, centerY + offset + 1, bracketColor);
+        context.fill(centerX + offset, centerY + offset - len + 1, centerX + offset + 1, centerY + offset + 1, bracketColor);
 
-        if (isDirectOnHitbox && inReach) {
-            context.fill(centerX - 1, centerY - 1, centerX + 1, centerY + 1, 0xEE5CF2C2);
+        if (directOnHitbox && inReach) {
+            context.fill(centerX - 1, centerY - 1, centerX + 1, centerY + 1, 0xF0FF4D4D);
         }
-
-        float hp = aimFocusTarget.getHealth() + aimFocusTarget.getAbsorptionAmount();
-        String quickTag = aimFocusTarget.getName().getString() + " §7• " + formatHealthColor(hp) + String.format("%.1f❤", hp);
-        int tagWidth = textRenderer.getWidth(quickTag);
-        context.drawTextWithShadow(textRenderer, quickTag, centerX - (tagWidth / 2), centerY - 19, 0xFFE6ECF2);
     }
 
-    private void renderMiniTargetHud(DrawContext context, TextRenderer textRenderer, PlayerEntity target, int centerX, int centerY, float remainingRatio) {
-        int boxX = centerX + 14;
-        int boxY = centerY + 12;
-        int boxW = 94;
-        int boxH = 30;
-
-        context.fill(boxX, boxY, boxX + boxW, boxY + boxH, 0x8A12161C);
-        context.fill(boxX, boxY, boxX + boxW, boxY + 1, 0x554EE8B8);
-
-        String rawName = target.getName().getString();
-        if (rawName.length() > 10) {
-            rawName = rawName.substring(0, 10);
+    // Rakibin canini isminin hemen ustunde KIRMIZI yazıyla gosterir (armor yok, sade ve net)
+    private void renderTargetNameWithRedHealthAbove(
+            DrawContext context,
+            TextRenderer textRenderer,
+            PlayerEntity target,
+            float hpValue,
+            int centerX,
+            int centerY
+    ) {
+        String name = target.getName().getString();
+        if (name.length() > 14) {
+            name = name.substring(0, 14);
         }
 
-        float health = target.getHealth();
-        float maxHealth = Math.max(1.0f, target.getMaxHealth());
-        float absorption = target.getAbsorptionAmount();
-        float totalHp = health + absorption;
+        String redHpText = String.format("%.1f ♥", Math.max(0.0f, hpValue));
 
-        String hpText = formatHealthColor(totalHp) + String.format("%.1f", totalHp);
-        context.drawTextWithShadow(textRenderer, rawName, boxX + 4, boxY + 3, 0xFFEAEFF5);
+        int panelW = Math.max(textRenderer.getWidth(name), textRenderer.getWidth(redHpText)) + 12;
+        int panelH = 22;
+        int boxX = centerX - (panelW / 2);
+        int boxY = centerY - 38;
 
-        int hpW = textRenderer.getWidth(hpText);
-        context.drawTextWithShadow(textRenderer, hpText, boxX + boxW - hpW - 4, boxY + 3, 0xFFFFFFFF);
+        // Göz yormayan koyu yarı saydam zemin
+        context.fill(boxX, boxY, boxX + panelW, boxY + panelH, 0x88101318);
+        context.fill(boxX, boxY, boxX + panelW, boxY + 1, 0x88FF4D4D);
 
-        int barX = boxX + 4;
-        int barY = boxY + 13;
-        int barW = boxW - 8;
-        float hpPercent = MathHelper.clamp(health / maxHealth, 0.0f, 1.0f);
-        int filledW = Math.round(barW * hpPercent);
+        // Üst satır: KIRMIZI can yazısı (ismin üstünde)
+        int hpW = textRenderer.getWidth(redHpText);
+        context.drawTextWithShadow(textRenderer, redHpText, centerX - (hpW / 2), boxY + 2, 0xFFFF4D4D);
 
-        context.fill(barX, barY, barX + barW, barY + 2, 0x552A323D);
-        int barColor = hpPercent > 0.5f ? 0xCC4EE8B8 : (hpPercent > 0.25f ? 0xCCE8C84E : 0xCCE85D5D);
-        context.fill(barX, barY, barX + filledW, barY + 2, barColor);
-
-        int armorStartX = boxX + 4;
-        int armorY = boxY + 17;
-        int renderedCount = 0;
-
-        for (EquipmentSlot slot : ARMOR_SLOTS) {
-            ItemStack stack = target.getEquippedStack(slot);
-            if (!stack.isEmpty()) {
-                context.getMatrices().pushMatrix();
-                context.getMatrices().translate(armorStartX + (renderedCount * 11), armorY);
-                context.getMatrices().scale(0.55f, 0.55f);
-                context.drawItem(stack, 0, 0);
-                context.getMatrices().popMatrix();
-                renderedCount++;
-            }
-        }
-
-        if (renderedCount == 0) {
-            context.drawTextWithShadow(textRenderer, "§7Zirhsiz", armorStartX, armorY + 1, 0xAA9AA5B1);
-        }
-
-        int timerW = Math.round(boxW * MathHelper.clamp(remainingRatio, 0.0f, 1.0f));
-        context.fill(boxX, boxY + boxH - 1, boxX + timerW, boxY + boxH, 0x774EE8B8);
-    }
-
-    private String formatHealthColor(float hp) {
-        if (hp > 14.0f) return "§a";
-        if (hp > 7.0f) return "§e";
-        return "§c";
+        // Alt satır: Oyuncu adı
+        int nameW = textRenderer.getWidth(name);
+        context.drawTextWithShadow(textRenderer, name, centerX - (nameW / 2), boxY + 12, 0xFFF2F5F8);
     }
 }
