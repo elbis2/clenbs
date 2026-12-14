@@ -9,6 +9,7 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.render.Camera;
 import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.entity.player.PlayerEntity;
@@ -20,23 +21,32 @@ import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import org.joml.Matrix4f;
+import org.joml.Vector4f;
 import org.lwjgl.glfw.GLFW;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
 
 public class ProHud implements ClientModInitializer {
 
     private static boolean enabled = true;
     private static KeyBinding toggleKey;
 
-    // Vurulan veya odaklanilan aktif hedef
-    private static PlayerEntity activeTarget = null;
-    private static long lastActiveTimeMs = 0L;
-    private static final long ACTIVE_HOLD_MS = 3200L;
+    // Her oyuncu icin yumusatilmis can ve onceki 3D pozisyon (hareket tahmini / aim lead icin)
+    private static final Map<UUID, Float> smoothedHealthMap = new HashMap<>();
+    private static final Map<UUID, Vec3d> lastPosMap = new HashMap<>();
 
-    private static double targetDistance = -1.0;
-    private static boolean directOnHitbox = false;
+    // Son vurulan hedef ve vurus geri bildirimi
+    private static UUID lastAttackedUuid = null;
+    private static long lastAttackTimeMs = 0L;
+    private static final long HIT_CONFIRM_MS = 240L;
 
-    // Akici gecis icin yumusatilmis can degeri (yorgunken ani sicramalari onler)
-    private static float smoothHp = -1.0f;
+    // Crosshair odak durumu
+    private static PlayerEntity focusedPlayer = null;
+    private static double focusedDistance = -1.0;
+    private static boolean onTargetHitbox = false;
 
     @Override
     public void onInitializeClient() {
@@ -48,16 +58,14 @@ public class ProHud implements ClientModInitializer {
                 prohudCategory
         ));
 
-        // Rakibe vuruldugunda hedefi aninda kilitle ve sureyi yenile
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hitResult) -> {
-            if (world.isClient() && entity instanceof PlayerEntity targetPlayer && targetPlayer != player) {
-                activeTarget = targetPlayer;
-                lastActiveTimeMs = System.currentTimeMillis();
+            if (world.isClient() && entity instanceof PlayerEntity target && target != player) {
+                lastAttackedUuid = target.getUuid();
+                lastAttackTimeMs = System.currentTimeMillis();
             }
             return ActionResult.PASS;
         });
 
-        // Her tick'te odak ve menzil bilgisini guncelle
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             while (toggleKey.wasPressed()) {
                 enabled = !enabled;
@@ -70,33 +78,34 @@ public class ProHud implements ClientModInitializer {
             }
 
             if (!enabled || client.player == null || client.world == null) {
-                activeTarget = null;
-                directOnHitbox = false;
-                smoothHp = -1.0f;
+                focusedPlayer = null;
+                onTargetHitbox = false;
                 return;
             }
 
-            updateFocusTarget(client);
-
-            if (activeTarget != null && (!activeTarget.isAlive() || activeTarget.isRemoved())) {
-                activeTarget = null;
-            }
+            updateFocusAndTracking(client);
         });
 
         HudRenderCallback.EVENT.register(this::renderHud);
     }
 
-    private void updateFocusTarget(MinecraftClient client) {
+    private void updateFocusAndTracking(MinecraftClient client) {
         PlayerEntity self = client.player;
-        if (self == null) return;
+        if (self == null || client.world == null) return;
 
+        // 1. Oyuncularin pozisyon gecmisini guncelle (hareket yonunu hissetmek icin)
+        for (PlayerEntity p : client.world.getPlayers()) {
+            if (p == self || !p.isAlive() || p.isSpectator()) continue;
+            lastPosMap.putIfAbsent(p.getUuid(), p.getPos());
+        }
+
+        // 2. Crosshair hitbox kontrolu (6 blok)
         double maxRange = 6.0;
         Vec3d eyePos = self.getCameraPosVec(1.0f);
         Vec3d lookVec = self.getRotationVec(1.0f);
         Vec3d endVec = eyePos.add(lookVec.x * maxRange, lookVec.y * maxRange, lookVec.z * maxRange);
         Box searchBox = self.getBoundingBox().stretch(lookVec.multiply(maxRange)).expand(1.0);
 
-        // 1. Crosshair dogrudan rakip hitbox'ina degiyor mu?
         EntityHitResult hitResult = ProjectileUtil.raycast(
                 self,
                 eyePos,
@@ -107,144 +116,105 @@ public class ProHud implements ClientModInitializer {
         );
 
         if (hitResult != null && hitResult.getEntity() instanceof PlayerEntity direct) {
-            activeTarget = direct;
-            targetDistance = eyePos.distanceTo(hitResult.getPos());
-            directOnHitbox = true;
-            lastActiveTimeMs = System.currentTimeMillis();
+            focusedPlayer = direct;
+            focusedDistance = eyePos.distanceTo(hitResult.getPos());
+            onTargetHitbox = true;
             return;
         }
 
-        // 2. Tam merkezde degilse, yorgunken bile takibi kolaylastiran dar bakis konisindeki oyuncuyu bul
-        directOnHitbox = false;
-        PlayerEntity bestCandidate = null;
-        double bestDot = 0.968;
-        double bestDist = 7.0;
+        // 3. Dar bakis konisinde en yakin rakip
+        onTargetHitbox = false;
+        PlayerEntity best = null;
+        double bestDot = 0.965;
+        double bestDist = 18.0;
 
         for (PlayerEntity p : client.world.getPlayers()) {
             if (p == self || !p.isAlive() || p.isSpectator() || p.isInvisible()) continue;
             double dist = self.distanceTo(p);
-            if (dist > 7.0) continue;
+            if (dist > 18.0) continue;
 
-            Vec3d toPlayer = p.getBoundingBox().getCenter().subtract(eyePos).normalize();
-            double dot = lookVec.dotProduct(toPlayer);
+            Vec3d dir = p.getBoundingBox().getCenter().subtract(eyePos).normalize();
+            double dot = lookVec.dotProduct(dir);
             if (dot > bestDot) {
                 bestDot = dot;
-                bestCandidate = p;
+                best = p;
                 bestDist = dist;
             }
         }
 
-        if (bestCandidate != null) {
-            activeTarget = bestCandidate;
-            targetDistance = bestDist;
-            lastActiveTimeMs = System.currentTimeMillis();
-        } else if (System.currentTimeMillis() - lastActiveTimeMs > ACTIVE_HOLD_MS) {
-            activeTarget = null;
-            targetDistance = -1.0;
-        }
+        focusedPlayer = best;
+        focusedDistance = best != null ? bestDist : -1.0;
     }
 
     private void renderHud(DrawContext context, RenderTickCounter tickCounter) {
         if (!enabled) return;
 
         MinecraftClient client = MinecraftClient.getInstance();
-        if (client.player == null || client.options.hudHidden) return;
+        if (client.player == null || client.world == null || client.options.hudHidden) return;
 
-        if (activeTarget == null || !activeTarget.isAlive()) {
-            smoothHp = -1.0f;
-            return;
-        }
-
-        long elapsed = System.currentTimeMillis() - lastActiveTimeMs;
-        if (elapsed > ACTIVE_HOLD_MS) {
-            activeTarget = null;
-            smoothHp = -1.0f;
-            return;
-        }
-
-        int screenW = context.getScaledWindowWidth();
-        int screenH = context.getScaledWindowHeight();
-        int centerX = screenW / 2;
-        int centerY = screenH / 2;
+        int width = context.getScaledWindowWidth();
+        int height = context.getScaledWindowHeight();
+        int centerX = width / 2;
+        int centerY = height / 2;
         TextRenderer textRenderer = client.textRenderer;
+        float tickDelta = tickCounter.getTickProgress(true);
 
-        float tickDelta = tickCounter.getTickProgress(false);
-        float actualHp = activeTarget.getHealth() + activeTarget.getAbsorptionAmount();
-        if (smoothHp < 0.0f) {
-            smoothHp = actualHp;
-        } else {
-            smoothHp = MathHelper.lerp(Math.min(1.0f, tickDelta * 0.35f), smoothHp, actualHp);
-        }
+        // 1. HER OYUNCUNUN ISMININ / KAFASININ HEMEN USTUNDE KIRMIZI CAN (ZIRHSIZ)
+        renderAllPlayersRedHealthAboveName(context, textRenderer, client, width, height, tickDelta);
 
-        renderSmoothAimBrackets(context, centerX, centerY);
-        renderTargetNameWithRedHealthAbove(context, textRenderer, activeTarget, smoothHp, centerX, centerY);
+        // 2. YORGUNKEN BILE AIM & TAKIBI RAHATLATAN OZON / ODAK REHBERI
+        renderAimAssistance(context, centerX, centerY, tickDelta);
     }
 
-    // Yorgunken bile odak ve vurus zamanlamasini netlestiren ince, goz yormayan parantezler
-    private void renderSmoothAimBrackets(DrawContext context, int centerX, int centerY) {
-        boolean inReach = targetDistance > 0.0 && targetDistance <= 3.05;
-
-        int bracketColor;
-        if (directOnHitbox && inReach) {
-            bracketColor = 0xD8FF5A5A; // Vurus menzilinde yumusak kirmizi-mercan odak
-        } else if (directOnHitbox) {
-            bracketColor = 0xB8F0C475; // Hitbox ustunde ama menzil disinda yumusak altin
-        } else {
-            bracketColor = 0x789CC8E8; // Takip konisinde sakin buz mavisi
-        }
-
-        int offset = directOnHitbox ? 7 : 10;
-        int len = 3;
-
-        // Sol ust
-        context.fill(centerX - offset, centerY - offset, centerX - offset + len, centerY - offset + 1, bracketColor);
-        context.fill(centerX - offset, centerY - offset, centerX - offset + 1, centerY - offset + len, bracketColor);
-        // Sag ust
-        context.fill(centerX + offset - len + 1, centerY - offset, centerX + offset + 1, centerY - offset + 1, bracketColor);
-        context.fill(centerX + offset, centerY - offset, centerX + offset + 1, centerY - offset + len, bracketColor);
-        // Sol alt
-        context.fill(centerX - offset, centerY + offset, centerX - offset + len, centerY + offset + 1, bracketColor);
-        context.fill(centerX - offset, centerY + offset - len + 1, centerX - offset + 1, centerY + offset + 1, bracketColor);
-        // Sag alt
-        context.fill(centerX + offset - len + 1, centerY + offset, centerX + offset + 1, centerY + offset + 1, bracketColor);
-        context.fill(centerX + offset, centerY + offset - len + 1, centerX + offset + 1, centerY + offset + 1, bracketColor);
-
-        if (directOnHitbox && inReach) {
-            context.fill(centerX - 1, centerY - 1, centerX + 1, centerY + 1, 0xF0FF4D4D);
-        }
-    }
-
-    // Rakibin canini isminin hemen ustunde KIRMIZI yazıyla gosterir (armor yok, sade ve net)
-    private void renderTargetNameWithRedHealthAbove(
+    private void renderAllPlayersRedHealthAboveName(
             DrawContext context,
             TextRenderer textRenderer,
-            PlayerEntity target,
-            float hpValue,
-            int centerX,
-            int centerY
+            MinecraftClient client,
+            int screenW,
+            int screenH,
+            float tickDelta
     ) {
-        String name = target.getName().getString();
-        if (name.length() > 14) {
-            name = name.substring(0, 14);
-        }
+        PlayerEntity self = client.player;
+        if (self == null || client.world == null) return;
 
-        String redHpText = String.format("%.1f ♥", Math.max(0.0f, hpValue));
+        Camera camera = client.gameRenderer.getCamera();
+        Vec3d camPos = camera.getPos();
 
-        int panelW = Math.max(textRenderer.getWidth(name), textRenderer.getWidth(redHpText)) + 12;
-        int panelH = 22;
-        int boxX = centerX - (panelW / 2);
-        int boxY = centerY - 38;
+        // Kamera bakis ve sag/yukari eksenleri ile ekran yansitma
+        Vec3d forward = Vec3d.fromPolar(camera.getPitch(), camera.getYaw()).normalize();
+        Vec3d worldUp = new Vec3d(0.0, 1.0, 0.0);
+        Vec3d right = forward.crossProduct(worldUp).normalize();
+        Vec3d up = right.crossProduct(forward).normalize();
 
-        // Göz yormayan koyu yarı saydam zemin
-        context.fill(boxX, boxY, boxX + panelW, boxY + panelH, 0x88101318);
-        context.fill(boxX, boxY, boxX + panelW, boxY + 1, 0x88FF4D4D);
+        double fovRad = Math.toRadians(client.options.getFov().getValue());
+        double tanHalfFov = Math.tan(fovRad * 0.5);
+        double aspect = (double) screenW / Math.max(1.0, screenH);
 
-        // Üst satır: KIRMIZI can yazısı (ismin üstünde)
-        int hpW = textRenderer.getWidth(redHpText);
-        context.drawTextWithShadow(textRenderer, redHpText, centerX - (hpW / 2), boxY + 2, 0xFFFF4D4D);
+        for (PlayerEntity player : client.world.getPlayers()) {
+            if (player == self || !player.isAlive() || player.isSpectator() || player.isInvisible()) {
+                continue;
+            }
 
-        // Alt satır: Oyuncu adı
-        int nameW = textRenderer.getWidth(name);
-        context.drawTextWithShadow(textRenderer, name, centerX - (nameW / 2), boxY + 12, 0xFFF2F5F8);
-    }
-}
+            double dist = self.distanceTo(player);
+            if (dist > 48.0) continue;
+
+            // Oyuncunun isminin/kafasinin hemen ustu (yaklasik ayak + yukseklik + 0.52 blok)
+            double ix = MathHelper.lerp(tickDelta, player.lastX, player.getX());
+            double iy = MathHelper.lerp(tickDelta, player.lastY, player.getY()) + player.getHeight() + 0.52;
+            double iz = MathHelper.lerp(tickDelta, player.lastZ, player.getZ());
+
+            Vec3d rel = new Vec3d(ix - camPos.x, iy - camPos.y, iz - camPos.z);
+            double zCam = rel.dotProduct(forward);
+            if (zCam <= 0.15) continue; // Kameranin arkasindakileri cizme
+
+            double xCam = rel.dotProduct(right);
+            double yCam = rel.dotProduct(up);
+
+            double ndcX = xCam / (zCam * tanHalfFov * aspect);
+            double ndcY = yCam / (zCam * tanHalfFov);
+
+            int drawX = (int) ((ndcX * 0.5 + 0.5) * screenW);
+            int drawY = (int) ((-ndcY * 0.5 + 0.5) * screenH);
+
+            if (drawX < -40 || drawX > screenW + 40 || drawY < -30 || drawY > screenH + 30) {
+                continue
