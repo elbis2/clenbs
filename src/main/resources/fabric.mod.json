@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "prohud",
+  "version": "${version}",
+  "name": "Pro PvP Focus HUD",
+  "description": "Goz yormayan, sifir takilmali, target odakli PvP HUD ve aim yardimcisi.",
+  "authors": ["Hakan"],
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.hakan.prohud.ProHud"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.1",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
