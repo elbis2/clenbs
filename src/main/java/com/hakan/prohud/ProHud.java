@@ -43,7 +43,11 @@ public class ProHud implements ClientModInitializer {
 
     private static float currentZoomFactor = 1.0f;
 
-    private static PlayerEntity magnetTarget = null;
+    // Akici hedef kilidi ve takip durumu
+    private static PlayerEntity lockedTarget = null;
+    private static long lastTargetSeenMs = 0L;
+    private static final long TARGET_MEMORY_MS = 450L;
+
     private static double targetDistance = -1.0;
     private static boolean onTargetHitbox = false;
 
@@ -75,11 +79,22 @@ public class ProHud implements ClientModInitializer {
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hitResult) -> {
             if (world.isClient() && entity instanceof PlayerEntity target && target != player) {
                 lastAttackTimeMs = System.currentTimeMillis();
+                // Vurulan oyuncuya oncelikli yumusak kilit ver
+                lockedTarget = target;
+                lastTargetSeenMs = System.currentTimeMillis();
             }
             return ActionResult.PASS;
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            // Herhangi bir ekran aciksa (sohbet, trade, envanter, sandik, esc) hicbir sey yapma
+            if (client.currentScreen != null) {
+                lockedTarget = null;
+                onTargetHitbox = false;
+                currentZoomFactor = 1.0f;
+                return;
+            }
+
             while (toggleHudKey.wasPressed()) {
                 enabled = !enabled;
                 if (client.player != null) {
@@ -101,7 +116,7 @@ public class ProHud implements ClientModInitializer {
             }
 
             if (client.player == null || client.world == null) {
-                magnetTarget = null;
+                lockedTarget = null;
                 onTargetHitbox = false;
                 currentZoomFactor = 1.0f;
                 return;
@@ -112,33 +127,29 @@ public class ProHud implements ClientModInitializer {
             currentZoomFactor = MathHelper.lerp(0.35f, currentZoomFactor, desiredZoom);
 
             if (!enabled) {
-                magnetTarget = null;
+                lockedTarget = null;
                 onTargetHitbox = false;
                 return;
             }
 
-            updateTargetAndSoftMagnet(client);
+            selectBestTarget(client);
         });
 
         HudRenderCallback.EVENT.register(this::renderHud);
     }
 
-    private void updateTargetAndSoftMagnet(MinecraftClient client) {
+    private void selectBestTarget(MinecraftClient client) {
         PlayerEntity self = client.player;
         if (self == null || client.world == null) return;
 
-        boolean holdingUtilityBlock =
-                self.getMainHandStack().isOf(Items.COBWEB) ||
-                self.getMainHandStack().isOf(Items.TNT) ||
-                self.getOffHandStack().isOf(Items.COBWEB) ||
-                self.getOffHandStack().isOf(Items.TNT);
-
+        long now = System.currentTimeMillis();
         double maxScan = 5.5;
         Vec3d eyePos = self.getCameraPosVec(1.0f);
         Vec3d lookVec = self.getRotationVec(1.0f);
         Vec3d endVec = eyePos.add(lookVec.x * maxScan, lookVec.y * maxScan, lookVec.z * maxScan);
         Box searchBox = self.getBoundingBox().stretch(lookVec.multiply(maxScan)).expand(1.0);
 
+        // 1. Dogrudan hitbox ustundeki oyuncu
         EntityHitResult hitResult = ProjectileUtil.raycast(
                 self,
                 eyePos,
@@ -149,55 +160,117 @@ public class ProHud implements ClientModInitializer {
         );
 
         if (hitResult != null && hitResult.getEntity() instanceof PlayerEntity direct) {
-            magnetTarget = direct;
+            lockedTarget = direct;
+            lastTargetSeenMs = now;
             targetDistance = eyePos.distanceTo(hitResult.getPos());
             onTargetHitbox = true;
-        } else {
-            onTargetHitbox = false;
-            PlayerEntity best = null;
-            double bestDot = 0.972;
-            double bestDist = 6.0;
+            return;
+        }
 
-            for (PlayerEntity p : client.world.getPlayers()) {
-                if (p == self || !p.isAlive() || p.isSpectator() || p.isInvisible()) continue;
-                double dist = self.distanceTo(p);
-                if (dist > 6.0) continue;
+        onTargetHitbox = false;
 
-                Vec3d center = p.getBoundingBox().getCenter();
-                Vec3d dir = center.subtract(eyePos).normalize();
+        // 2. Mevcut kilitli hedef hala gecerli ve yakin mi? (Kalabalikta hedef atlamasini onler)
+        if (lockedTarget != null) {
+            boolean valid = lockedTarget.isAlive()
+                    && !lockedTarget.isRemoved()
+                    && !lockedTarget.isSpectator()
+                    && !lockedTarget.isInvisible()
+                    && self.distanceTo(lockedTarget) <= 5.5
+                    && self.canSee(lockedTarget);
+
+            if (valid) {
+                Vec3d dir = lockedTarget.getBoundingBox().getCenter().subtract(eyePos).normalize();
                 double dot = lookVec.dotProduct(dir);
-                if (dot > bestDot) {
-                    bestDot = dot;
+                if (dot > 0.94 && (now - lastTargetSeenMs) <= TARGET_MEMORY_MS) {
+                    targetDistance = self.distanceTo(lockedTarget);
+                    return;
+                }
+            }
+        }
+
+        // 3. Yeni en uygun hedefi sec (hem aciya hem mesafeye gore dengeli skor)
+        PlayerEntity best = null;
+        double bestScore = -1.0;
+        double bestDist = -1.0;
+
+        for (PlayerEntity p : client.world.getPlayers()) {
+            if (p == self || !p.isAlive() || p.isSpectator() || p.isInvisible()) continue;
+            double dist = self.distanceTo(p);
+            if (dist > 5.2 || !self.canSee(p)) continue;
+
+            Vec3d center = p.getBoundingBox().getCenter();
+            Vec3d dir = center.subtract(eyePos).normalize();
+            double dot = lookVec.dotProduct(dir);
+
+            if (dot > 0.962) {
+                double angleScore = (dot - 0.962) / (1.0 - 0.962);
+                double distScore = 1.0 - (dist / 5.2);
+                double totalScore = angleScore * 0.72 + distScore * 0.28;
+
+                if (totalScore > bestScore) {
+                    bestScore = totalScore;
                     best = p;
                     bestDist = dist;
                 }
             }
-
-            magnetTarget = best;
-            targetDistance = best != null ? bestDist : -1.0;
         }
 
-        if (softMagnetEnabled && !holdingUtilityBlock && magnetTarget != null && targetDistance > 0.4 && targetDistance <= 4.5) {
-            Vec3d aimPoint = magnetTarget.getBoundingBox().getCenter().add(0.0, 0.12, 0.0);
-            double dx = aimPoint.x - eyePos.x;
-            double dy = aimPoint.y - eyePos.y;
-            double dz = aimPoint.z - eyePos.z;
-            double horizDist = Math.sqrt(dx * dx + dz * dz);
-
-            if (horizDist > 0.001) {
-                float desiredYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
-                float desiredPitch = (float) (-Math.toDegrees(Math.atan2(dy, horizDist)));
-
-                float yawDiff = MathHelper.wrapDegrees(desiredYaw - self.getYaw());
-                float pitchDiff = MathHelper.wrapDegrees(desiredPitch - self.getPitch());
-
-                if (Math.abs(yawDiff) < 14.0f && Math.abs(pitchDiff) < 12.0f) {
-                    float pullStrength = onTargetHitbox ? 0.045f : 0.085f;
-                    self.setYaw(self.getYaw() + yawDiff * pullStrength);
-                    self.setPitch(MathHelper.clamp(self.getPitch() + pitchDiff * (pullStrength * 0.75f), -90.0f, 90.0f));
-                }
-            }
+        lockedTarget = best;
+        targetDistance = bestDist;
+        if (best != null) {
+            lastTargetSeenMs = now;
         }
+    }
+
+    // Her karede (FPS hizinda) puruzsuz, miknatis gibi ama esnek aim yumusatmasi
+    private void applySmoothFrameAim(MinecraftClient client, float tickDelta) {
+        if (!enabled || !softMagnetEnabled || client.currentScreen != null) return;
+
+        PlayerEntity self = client.player;
+        if (self == null || lockedTarget == null || !lockedTarget.isAlive()) return;
+
+        // Orumcek agi veya TNT tutarken aim cekmesini tamamen durdur
+        boolean holdingUtility =
+                self.getMainHandStack().isOf(Items.COBWEB) ||
+                self.getMainHandStack().isOf(Items.TNT) ||
+                self.getOffHandStack().isOf(Items.COBWEB) ||
+                self.getOffHandStack().isOf(Items.TNT);
+        if (holdingUtility) return;
+
+        if (targetDistance <= 0.35 || targetDistance > 4.6) return;
+
+        Vec3d eyePos = self.getCameraPosVec(tickDelta);
+        // Hedefin akici (interpolated) govde-ust merkez noktasi
+        double tx = MathHelper.lerp(tickDelta, lockedTarget.lastX, lockedTarget.getX());
+        double ty = MathHelper.lerp(tickDelta, lockedTarget.lastY, lockedTarget.getY()) + lockedTarget.getStandingEyeHeight() * 0.72;
+        double tz = MathHelper.lerp(tickDelta, lockedTarget.lastZ, lockedTarget.getZ());
+
+        double dx = tx - eyePos.x;
+        double dy = ty - eyePos.y;
+        double dz = tz - eyePos.z;
+        double horizDist = Math.sqrt(dx * dx + dz * dz);
+        if (horizDist < 0.001) return;
+
+        float desiredYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float desiredPitch = (float) (-Math.toDegrees(Math.atan2(dy, horizDist)));
+
+        float yawDiff = MathHelper.wrapDegrees(desiredYaw - self.getYaw());
+        float pitchDiff = MathHelper.wrapDegrees(desiredPitch - self.getPitch());
+
+        float absYaw = Math.abs(yawDiff);
+        float absPitch = Math.abs(pitchDiff);
+
+        // Cok genis acilarda veya tam merkeze oturmusken gereksiz titreme yapma
+        if (absYaw > 16.0f || absPitch > 14.0f) return;
+        if (absYaw < 0.25f && absPitch < 0.25f) return;
+
+        // Aciya gore dogal ease-in: kenardayken biraz daha destekli, merkeze yaklastikca cok yumusak
+        float angleFactor = MathHelper.clamp(absYaw / 16.0f, 0.25f, 1.0f);
+        float baseSpeed = onTargetHitbox ? 0.022f : 0.048f;
+        float frameStep = MathHelper.clamp(baseSpeed * angleFactor * Math.max(0.25f, tickDelta), 0.005f, 0.09f);
+
+        self.setYaw(self.getYaw() + yawDiff * frameStep);
+        self.setPitch(MathHelper.clamp(self.getPitch() + pitchDiff * (frameStep * 0.70f), -90.0f, 90.0f));
     }
 
     private void renderHud(DrawContext context, RenderTickCounter tickCounter) {
@@ -205,13 +278,18 @@ public class ProHud implements ClientModInitializer {
 
         MinecraftClient client = MinecraftClient.getInstance();
         if (client.player == null || client.world == null || client.options.hudHidden) return;
+        if (client.currentScreen != null) return;
+
+        float tickDelta = tickCounter.getTickProgress(true);
+
+        // Frame bazli puruzsuz aim uygulamasi
+        applySmoothFrameAim(client, tickDelta);
 
         int width = context.getScaledWindowWidth();
         int height = context.getScaledWindowHeight();
         int centerX = width / 2;
         int centerY = height / 2;
         TextRenderer textRenderer = client.textRenderer;
-        float tickDelta = tickCounter.getTickProgress(true);
 
         renderSmallRedHealthAboveNames(context, textRenderer, client, width, height, tickDelta);
         renderCleanFocusIndicator(context, centerX, centerY);
@@ -305,7 +383,7 @@ public class ProHud implements ClientModInitializer {
             context.fill(centerX + 2, centerY + 2, centerX + 3, centerY + 3, 0xDDFF6B6B);
         }
 
-        if (magnetTarget == null) return;
+        if (lockedTarget == null) return;
 
         boolean inReach = targetDistance > 0.0 && targetDistance <= 3.05;
         int color = inReach ? 0xCCFF5252 : (onTargetHitbox ? 0x99F0C878 : 0x609CC4E4);
